@@ -1,440 +1,458 @@
-# Authora (`rust-team-project`)
+# Authora
 
-Mini-blockchain privée en **Proof of Authority (PoA)**, écrite en Rust : un
-workspace, **3 full nodes** validateurs et un **client de benchmark**. La
-consigne d'origine est dans [authora.md](authora.md) ; ce README suit son plan
-et indique, pour chaque partie, ce qui a été réalisé et où se trouve le code.
+A small private blockchain written in Rust, using **Proof of Authority (PoA)**.
+Three validator nodes receive signed transactions, gossip them to each other
+over WebSockets, and take turns producing one signed block every
+`BLOCK_TIME_SECS` seconds. A benchmark client floods the network with
+transactions and checks that every node ends up with the same chain.
 
-**Sommaire** : [Objectif](#objectif) · [Stack](#stack) · [Workspace](#structure-du-workspace) ·
-[Structures de données](#structures-de-données-crate-blockchain) · [Cryptographie](#cryptographie) ·
-[Réseau](#réseau) · [Consensus PoA](#consensus-poa) · [Benchmark et métriques](#benchmark-et-métriques) ·
-[Démo finale](#démo-finale-attendue) · [Robustesse réseau](#robustesse-réseau-ce-que-les-tests-multi-pc-ont-révélé) ·
-[Écarts avec la spec](#écarts-avec-la-spec) · [Lancer le projet](#lancer-la-démo-dans-4-terminaux)
+The original assignment (in French) is in [authora.md](authora.md). A recap of
+the network bugs found while testing on real machines is in
+[NETWORK_RECAP.md](NETWORK_RECAP.md).
 
-## Objectif
+**Contents**:
+[What it does](#what-it-does) ·
+[Quick start](#quick-start-one-machine-4-terminals) ·
+[Running on 3 machines](#running-on-3-machines) ·
+[Architecture](#architecture) ·
+[Design choices](#design-choices) ·
+[Configuration](#configuration) ·
+[Node HTTP API](#node-http-api) ·
+[Dashboard](#dashboard) ·
+[Testing](#testing) ·
+[Benchmarks and profiling](#benchmarks-and-profiling) ·
+[Known limits](#known-limits)
 
-Trois nodes, chacun détenteur d'une clé ed25519 autorisée, reçoivent des
-transactions signées, se les diffusent (gossip) et produisent à tour de rôle un
-bloc signé toutes les `BLOCK_TIME_SECS` secondes. À la fin, les trois nodes ont
-**la même chaîne**, et l'on mesure le **TPS**, la **latence de propagation**, le
-**lag de synchronisation** et le **temps de finalité**.
+## What it does
 
-## Stack
+1. Three nodes start, each with its own ed25519 key, and find each other on the
+   local network through mDNS.
+2. The client signs transactions with many sender keys and sends them in
+   batches to one node (`POST /transactions`).
+3. That node checks each transaction, adds the valid ones to its mempool and
+   gossips them to the other nodes.
+4. Validators take turns (round-robin): the expected proposer drains its
+   mempool, builds a block, signs it and broadcasts it.
+5. Every node checks every block (hashes, signatures, proposer, nonces) before
+   adding it to its chain.
+6. The client waits until every transaction is included on **all** nodes, then
+   prints throughput, propagation latency, finality time and per-node metrics.
 
-| Besoin | Crate utilisé |
-|---|---|
-| Runtime async | `tokio` |
-| Serveur HTTP + WebSocket | `axum` 0.8 (`ws`) |
-| Client WebSocket (connexion aux peers) | `tokio-tungstenite` |
-| Hachage | `sha2` (SHA-256) |
-| Signatures, paires de clés | `ed25519-dalek` |
-| Sérialisation | `serde` + `serde_json` |
-| Client HTTP (benchmark) | `reqwest` |
-| Génération de clés | `rand` |
-| *Ajouts* : découverte des peers | `mdns-sd` |
-| *Ajouts* : vérification parallèle des signatures | `rayon` |
-| *Ajouts* : logs, CORS du dashboard | `tracing`, `tower-http` |
+## Quick start (one machine, 4 terminals)
 
-## Structure du workspace
-
-```
-rust-team-project/
-├── Cargo.toml                 ← workspace (blockchain, node, client)
-├── crates/
-│   ├── blockchain/            ← lib : types et règles du protocole
-│   │   └── src/ block.rs · transaction.rs · chain.rs · mempool.rs
-│   ├── node/                  ← binaire : full node
-│   │   └── src/ main.rs       ← lecture de la config (.env / variables)
-│   │            lib.rs        ← état partagé, routes, démarrage
-│   │            api.rs        ← HTTP : soumission des TX, blocs, métriques
-│   │            p2p.rs        ← gossip WebSocket entre nodes
-│   │            discovery.rs  ← découverte mDNS + reconnexion
-│   │            validator.rs  ← production et acceptation des blocs
-│   │            metrics.rs    ← compteurs (TPS, propagation, finalité…)
-│   │            dashboard.html← dashboard live servi sur /
-│   │            testnet.rs    ← réseau de 3 nodes en mémoire (tests, benchs)
-│   └── client/                ← binaire : spammer / benchmark
-│       └── src/ main.rs · network.rs · confirmation.rs
-└── scripts/ stress.sh · profile-nodes.sh
-```
-
-La répartition de la consigne (P1 `blockchain`, P2 réseau du node, P3
-validateur + client) se retrouve dans ce découpage : `blockchain` ne dépend
-d'aucun réseau et se teste seul, `node` et `client` s'appuient dessus.
-
-## Structures de données (crate `blockchain`)
-
-| Type | Contenu | Règles vérifiées |
-|---|---|---|
-| `Transaction` | `from`, `to` (clés publiques), `amount`, `nonce`, `timestamp`, `signature` | Signature ed25519 de l'expéditeur sur tous les autres champs ; hash SHA-256 = identifiant de la TX |
-| `Block` | `BlockData` (`index`, `timestamp`, `prev_hash`, `hash`, `transactions`, `tx_root`) + `validator` + `signature` | `tx_root` = hash des TX, `hash` recalculé, signature du validateur sur l'en-tête |
-| `Chain` | Blocs depuis la genèse + liste ordonnée des validateurs | Successeur valide : bon index, bon `prev_hash`, horodatage croissant, validateur autorisé **et** proposant attendu, signatures, nonces des expéditeurs, au plus `MAX_TXS_PER_BLOCK` (20 000) TX |
-| `Mempool` | TX en attente, indexées par hash, avec déduplication | Refuse les doublons ; `drain` ne prend que les TX dont le nonce suit celui de la chaîne (ordre par expéditeur) |
-
-**Anti-rejeu** : chaque expéditeur a un `nonce` qui doit valoir exactement le
-suivant attendu par la chaîne. Une TX rejouée ou hors ordre est refusée.
-
-## Cryptographie
-
-- **Clé du node** : `SECRET_KEY` (32 octets hex). Le node affiche sa clé
-  publique au démarrage (`node public key: …`), à mettre dans
-  `AUTHORIZED_VALIDATORS` sur les trois machines.
-- **Signature des TX** côté client, **signature des blocs** côté validateur.
-- **Vérification** de toutes les signatures à la réception, par tous les nodes.
-  Pour tenir la charge, les signatures d'un lot sont vérifiées **en parallèle**
-  (`rayon`) et **hors des verrous** de la chaîne et du mempool.
-
-## Réseau
-
-```
-[Client] ── HTTP POST /transactions (lots de TX) ──► [Node A]
-                                                        │  gossip WebSocket (/ws)
-                                        ┌───────────────┴───────────────┐
-                                     [Node B] ◄──────── WS ────────► [Node C]
-```
-
-- **Entrée HTTP (`api.rs`)** : `POST /transactions` accepte un **lot** de TX,
-  vérifie chacune, ajoute les valides au mempool et les diffuse aux peers en un
-  seul message (`NewTxs`).
-- **Gossip (`p2p.rs`)** : chaque paire de nodes partage une connexion
-  WebSocket. Messages échangés (JSON `{"type", "payload"}`) :
-
-  | Message | Rôle |
-  |---|---|
-  | `Hello(clé)` | Premier message : identité de l'émetteur (détecte une connexion à soi-même) |
-  | `NewTx` / `NewTxs` | Transactions admises |
-  | `NewBlock` | Bloc produit ou relayé |
-  | `HistoryEnd` | Fin de l'historique envoyé à un nouveau peer |
-  | `Ping` | Battement de cœur (connexion vivante) |
-
-- **À la connexion**, chaque node renvoie à l'autre toute sa chaîne puis son
-  mempool (*replay*) : un node relancé ou en retard rattrape ainsi les autres.
-- **Découverte** : la consigne prévoyait des adresses codées en dur. Nous
-  utilisons **mDNS** (`discovery.rs`) : les nodes d'un même réseau se trouvent
-  seuls, sans configuration. Seul le node d'identifiant le plus petit initie la
-  connexion de chaque paire (une seule connexion par paire), et il la rétablit
-  après toute coupure.
-
-## Consensus PoA
-
-- **Rotation (round-robin)** : le bloc d'index *n* revient à
-  `AUTHORIZED_VALIDATORS[n % 3]`. L'ordre de la liste doit donc être
-  **identique sur les trois nodes**.
-- **Production (`validator.rs`)** : toutes les `BLOCK_TIME_SECS`, si c'est son
-  tour, le node vide le mempool (dans la limite de 20 000 TX), construit le
-  bloc, le signe, l'ajoute à sa chaîne et le diffuse. Les **blocs vides** sont
-  produits aussi, sinon la rotation se bloquerait.
-- **Acceptation d'un bloc reçu** : toutes les règles de `Chain` ci-dessus. Un
-  bloc déjà connu est ignoré ; un bloc invalide fait couper la connexion, qui
-  est rétablie et rejoue l'historique (`sync_resets` dans les métriques).
-- **Synchronisation au démarrage** : un node ne produit rien avant d'avoir reçu
-  l'historique de ses peers (voir [Robustesse](#robustesse-réseau-ce-que-les-tests-multi-pc-ont-révélé)).
-
-## Benchmark et métriques
-
-Le **client** (`crates/client`) signe des TX avec plusieurs clés expéditeurs,
-les envoie en lots par `CONCURRENCY` tâches parallèles, puis **vérifie leur
-inclusion sur tous les nodes** (`METRICS_URLS`) et affiche le bilan. Il peut
-aussi simuler un trafic continu (lots et pauses aléatoires).
-
-| Métrique de la consigne | Où la lire | Calcul |
-|---|---|---|
-| TPS | `GET /metrics` → `tps`, bilan du client | Débit réel de la dernière rafale : TX reçues entre la première et la dernière réception (une rafale se termine après 1 s sans TX) |
-| Latence de propagation | `avg_propagation_ms` | Horodatage de la TX (posé par le client) → réception par chaque node |
-| Lag de synchronisation | `mempool_len`, `height`, `last_block_hash` de chaque node | Écart entre les nodes, visible sur le dashboard |
-| Temps de finalité | `avg_finality_ms`, bilan du client | TX soumise → incluse dans un bloc sur **tous** les nodes |
-
-Outils complémentaires : [dashboard live](#dashboard),
-[stress test multi-machines](#stress-test-scriptsstresssh),
-[benchmarks Criterion](#benchmark-réseau-criterion) et
-[flamegraphs](#flamegraph-par-node-samply).
-
-## Démo finale attendue
-
-| Étape de la consigne | Comment la montrer |
-|---|---|
-| 1. Les 3 nodes démarrent et se connectent | `connected to peer` dans les logs ; les 3 nodes sur le dashboard |
-| 2. Le client envoie 10 000 TX sur le node A | `TX_COUNT=10000 … cargo run --release -p client` (voir plus bas) |
-| 3. B et C reçoivent toutes les TX par gossip | `txs_received` de chaque node, courbes TX/s du dashboard |
-| 4. Le validateur désigné produit un bloc signé toutes les N s | Histogramme « TX par bloc », coloré par node producteur ; tableau des derniers blocs |
-| 5. Les 3 nodes ont la même chaîne | Bandeau « Synchronisés : 3 nodes sur le bloc #… » ; bilan `confirmed everywhere: 10000/10000` |
-| 6. Affichage TPS, propagation, longueur de chaîne | Cartes des nodes du dashboard ; `GET /metrics` |
-
-## Robustesse réseau (ce que les tests multi-PC ont révélé)
-
-Les tests sur 3 PC reliés par ZeroTier ou un partage de connexion ont montré
-des pannes absentes en local. Chacune a un correctif dédié :
-
-| Problème observé | Correctif |
-|---|---|
-| Un node relancé repart de la genèse et crée son propre bloc 1 → **fourche** et reconnexions en boucle | Le node ne produit qu'après la découverte des peers et la réception de **tout l'historique** de chacun (`HistoryEnd`) |
-| Une connexion morte sans erreur laisse un node **isolé** ; la chaîne se bloque à son tour | **Heartbeat** : `Ping` toutes les 2 s, connexion coupée après 15 s de silence puis rétablie |
-| Sur un partage de connexion iPhone, tous les appareils ont l'adresse `192.0.0.2` → un node **se connecte à lui-même** | Ces adresses sont ignorées, et le message `Hello` (clé publique) fait refuser toute connexion à soi-même |
-| TPS moyen depuis le démarrage, trompeur | TPS mesuré sur la **dernière rafale** |
-| Bloc trop gros pour une trame WebSocket (16 Mo) | Plafond de **20 000 TX par bloc** |
-
-**Limites encore ouvertes** : si un validateur est arrêté, la chaîne attend son
-tour (pas de saut de tour) ; une fourche déjà formée n'est pas réparée
-automatiquement (pas de règle de la chaîne la plus longue) ; sur un réseau lent
-ou relayé, le débit entre nodes chute nettement. Préférer un même réseau local.
-
-## Écarts avec la spec
-
-| Spec | Implémentation | Raison |
-|---|---|---|
-| `POST /tx`, une TX | `POST /transactions`, un lot de TX | Débit : moins de requêtes et un seul message de gossip par lot |
-| Peers codés en dur | Découverte mDNS | Aucune IP à saisir, fonctionne sur 3 PC |
-| `Message { NewTx, NewBlock, Ping }` | + `NewTxs`, `HistoryEnd`, `Hello` | Lots, rattrapage au démarrage, détection de soi-même |
-| `mempool.drain()` de toutes les TX | TX dans l'ordre des nonces, 20 000 max par bloc | Anti-rejeu et taille de trame |
-| Validation du successeur | + horodatage croissant, proposant attendu, nonces | Sécurité du consensus |
-| Bloc produit seulement s'il y a des TX | Blocs vides produits | La rotation ne doit pas se bloquer |
-
-## Lancer la démo dans 4 terminaux
-
-Installer Rust et Cargo, puis ouvrir **4 terminaux dans le dossier du projet**.
-Les commandes ci-dessous lancent les trois nodes sur la même machine avec des
-clés de démonstration distinctes et la même liste de validateurs.
-
-### Terminal 1 - Node A
+Requires a recent stable Rust toolchain (edition 2024). Open 4 terminals at the
+repository root. The keys below are demo keys: never use them for anything real.
 
 ```bash
-SECRET_KEY=0101010101010101010101010101010101010101010101010101010101010101 \
-AUTHORIZED_VALIDATORS=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394,ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1 \
-PORT=3000 \
-cargo run -p node
+# Same validator list for the 3 nodes, in the same order (it defines the rotation).
+export AUTHORIZED_VALIDATORS=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394,ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1
 ```
 
-### Terminal 2 - Node B
+Run that `export` in each node terminal, then:
 
 ```bash
-SECRET_KEY=0202020202020202020202020202020202020202020202020202020202020202 \
-AUTHORIZED_VALIDATORS=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394,ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1 \
-PORT=3001 \
-cargo run -p node
+# Terminal 1: node A
+SECRET_KEY=0101010101010101010101010101010101010101010101010101010101010101 PORT=3000 cargo run --release -p node
+
+# Terminal 2: node B
+SECRET_KEY=0202020202020202020202020202020202020202020202020202020202020202 PORT=3001 cargo run --release -p node
+
+# Terminal 3: node C
+SECRET_KEY=0303030303030303030303030303030303030303030303030303030303030303 PORT=3002 cargo run --release -p node
 ```
 
-### Terminal 3 - Node C
+Wait for `connected to peer` / `incoming peer connected` and the first
+`block added` lines. Open <http://127.0.0.1:3000/> to watch the live dashboard.
 
 ```bash
-SECRET_KEY=0303030303030303030303030303030303030303030303030303030303030303 \
-AUTHORIZED_VALIDATORS=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394,ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1 \
-PORT=3002 \
-cargo run -p node
-```
-
-Attendre les messages `connected to peer` / `incoming peer connected` et les premiers `block added` avant de lancer le client.
-
-### Terminal 4 - Client
-
-Pour un test rapide (10 TX) :
-
-```bash
-NODE_URL=http://127.0.0.1:3000 \
-METRICS_URLS=http://127.0.0.1:3000,http://127.0.0.1:3001,http://127.0.0.1:3002 \
-TX_COUNT=10 \
-CONCURRENCY=2 \
-BATCH_SIZE=5 \
-CONFIRM_TIMEOUT_SECS=60 \
-cargo run -p client
-```
-
-Pour simuler du trafic en continu (lots et pauses aléatoires) jusqu'à Ctrl+C :
-
-```bash
-cargo run --release -p client
-```
-
-Pour le benchmark à 10 000 TX (débit maximal, sans pause) :
-
-```bash
+# Terminal 4: client, 10 000 TX at full speed, confirmed on all 3 nodes
 NODE_URL=http://127.0.0.1:3000 \
 METRICS_URLS=http://127.0.0.1:3000,http://127.0.0.1:3001,http://127.0.0.1:3002 \
 TX_COUNT=10000 MIN_BATCH_SIZE=100 MAX_PAUSE_MS=0 \
 cargo run --release -p client
 ```
 
-Le bilan attendu contient :
+Expected summary line:
 
 ```text
 confirmed everywhere: 10000/10000, pending: 0
 ```
 
-## Lancer sur 3 PC différents (même réseau local)
+Other client modes:
 
-Les nodes écoutent sur `0.0.0.0` et se découvrent automatiquement via mDNS sur le même Wi-Fi ou partage de connexion. Chaque PC peut garder `PORT=3000`.
+```bash
+# Small smoke test
+TX_COUNT=10 CONCURRENCY=2 BATCH_SIZE=5 cargo run -p client
 
-1. **Sur chaque PC**, générer une clé secrète et récupérer sa clé publique :
+# Continuous random traffic (random batch sizes and pauses) until Ctrl+C
+cargo run --release -p client
+```
+
+## Running on 3 machines
+
+Nodes listen on `0.0.0.0` and discover each other through mDNS when they share
+a LAN, Wi-Fi or phone hotspot. Each machine can keep `PORT=3000`.
+
+1. On each machine, create a secret key and read its public key:
    ```bash
    openssl rand -hex 32
-   SECRET_KEY=<CLE_PRIVEE_DU_PC> cargo run -p node
+   SECRET_KEY=<secret> cargo run -p node
    ```
-   Le programme affiche `node public key: <CLE_PUBLIQUE>` puis s'arrête.
-
-2. **Partager les 3 clés publiques** et créer un fichier `.env` à la racine du projet sur chacun des 3 PC avec la **même liste `AUTHORIZED_VALIDATORS` dans le même ordre** :
+   The node prints `node public key: <hex>`, then exits because
+   `AUTHORIZED_VALIDATORS` is missing.
+2. Share the 3 public keys. On each machine, copy `.env.example` to `.env` at
+   the repository root and fill it. `AUTHORIZED_VALIDATORS` must be **identical,
+   in the same order**, on all machines:
    ```env
-   SECRET_KEY=<CLE_PRIVEE_DE_CE_PC>
+   SECRET_KEY=<this machine's secret>
    AUTHORIZED_VALIDATORS=<PUB_A>,<PUB_B>,<PUB_C>
    PORT=3000
    BLOCK_TIME_SECS=2
    ```
-
-3. **Lancer un node sur chaque PC** :
+3. Start a node on each machine: `cargo run --release -p node`. Allow port 3000
+   if the firewall asks.
+4. Run the client from one machine. To check inclusion on all nodes, list them:
    ```bash
-   cargo run --release -p node
+   METRICS_URLS=http://127.0.0.1:3000,http://<IP_B>:3000,http://<IP_C>:3000 \
+   TX_COUNT=10000 cargo run --release -p client
    ```
-   Attendre les messages `connected to peer` / `incoming peer connected` et `block added` sur les 3 machines. (Autoriser le port `3000` si le pare-feu demande confirmation.)
+5. Watch `http://<IP_A>:3000/` in a browser.
 
-4. **Lancer le client depuis l'un des PC**. Il envoie les TX au node local (`http://127.0.0.1:3000` par défaut), qui les diffuse aux autres via les blocs :
-   ```bash
-   cargo run --release -p client
-   ```
-   Optionnel : pour vérifier que les TX sont incluses sur **les 3 nodes** (et afficher leurs métriques), ajouter leurs IP locales (`ipconfig getifaddr en0` sur macOS, `hostname -I` sur Linux, `ipconfig` sur Windows) :
-   ```bash
-   METRICS_URLS=http://127.0.0.1:3000,http://<IP_PC_B>:3000,http://<IP_PC_C>:3000 \
-   cargo run --release -p client
-   ```
+If a school or office Wi-Fi blocks traffic between devices (client isolation),
+mDNS will not work there: use a phone hotspot instead.
 
-5. **Suivre en direct** : ouvrir `http://<IP_PC_A>:3000/` dans un navigateur (voir [Dashboard](#dashboard)).
+## Architecture
 
-> **Astuce jour J** : si le Wi-Fi d'une salle ou d'une école bloque la découverte mDNS entre appareils ("client isolation"), connectez les 3 PC sur un partage de connexion téléphone.
+```text
+[client] -- HTTP POST /transactions (batches) --> [node A]
+                                                     |  WebSocket gossip (/ws)
+                                     +---------------+---------------+
+                                  [node B] <-------- WS --------> [node C]
+```
+
+Cargo workspace with three crates:
+
+```text
+crates/
+├── blockchain/          library: protocol types and rules, no networking
+│   └── src/ transaction.rs  signed transfer, hash = TX id
+│            block.rs        BlockData + validator signature, tx_root
+│            chain.rs        validated chain, validator rotation, nonces
+│            mempool.rs      pending TXs indexed by hash and by (sender, nonce)
+├── node/                binary + library: full validator node
+│   ├── src/ main.rs         reads config (.env / env vars), logging
+│   │        lib.rs          shared state, gossip messages, routes, startup
+│   │        api.rs          HTTP API (submit TXs, blocks, metrics, mempool)
+│   │        p2p.rs          one WebSocket per peer: replay, heartbeat, gossip
+│   │        discovery.rs    mDNS announce/browse, dial and reconnect loop
+│   │        validator.rs    block production and received-block handling
+│   │        metrics.rs      lock-free counters (TPS, propagation, finality)
+│   │        dashboard.html  live dashboard served on /
+│   │        testnet.rs      in-process 3-node network (feature `testnet`)
+│   ├── tests/network.rs     end-to-end test of the final demo
+│   └── benches/network.rs   Criterion network benchmarks + stress ramp
+└── client/              binary: load generator and benchmark
+    └── src/ main.rs         config, sender workers, summary
+             confirmation.rs waits for inclusion on every node
+scripts/
+├── stress.sh            local or multi-machine stress test with final checks
+└── profile-nodes.sh     3 nodes under samply for per-node flamegraphs
+```
+
+`blockchain` knows nothing about the network, so all consensus rules are unit
+tested without sockets. `node` and `client` both depend on it, so they agree on
+the exact encoding of transactions and blocks.
+
+### Data structures
+
+| Type | Fields | Checked rules |
+|---|---|---|
+| `Transaction` | `from`, `to` (public keys), `amount`, `nonce`, `timestamp` (ms), `signature` | ed25519 signature of the sender over every other field; its SHA-256 hash is the TX id |
+| `Block` | `BlockData` (`index`, `timestamp`, `prev_hash`, `hash`, `transactions`, `tx_root`) + `validator` + `signature` | `tx_root` and `hash` recomputed; validator signature over the header |
+| `Chain` | blocks since genesis + ordered validator list + next nonce per sender | index, `prev_hash`, non-decreasing timestamp, authorized **and expected** proposer, signatures, sender nonces, at most `MAX_TXS_PER_BLOCK` (20 000) TXs |
+| `Mempool` | pending TXs by hash, plus a `(sender, nonce)` index | rejects duplicates and already-seen TXs; `drain` takes only TXs whose nonce follows the chain |
+
+### Gossip messages
+
+JSON `{"type", "payload"}` over one WebSocket per pair of nodes:
+
+| Message | Purpose |
+|---|---|
+| `Hello(public key)` | First message: who is talking (detects a connection to ourselves) |
+| `NewTx` / `NewTxs` | Admitted transactions, one message per admitted batch |
+| `NewBlock` | Produced or relayed block |
+| `HistoryEnd` | End of the chain replay sent to a new peer |
+| `Ping` | Heartbeat on idle connections |
+
+## Design choices
+
+### Proof of Authority with strict round-robin
+
+Block `n` belongs to `AUTHORIZED_VALIDATORS[n % len]`. The rule is
+deterministic, needs no voting, and every node can check that a block came from
+the right validator. This is why the validator list must be identical, in the
+same order, on every node. Validators produce **empty blocks** too: skipping a
+turn when the mempool is empty would leave the others waiting on that turn
+forever.
+
+### Replay protection with per-sender nonces
+
+Each sender's transactions must carry exactly the next nonce the chain expects.
+That rejects replays, duplicates and out-of-order TXs, inside a block and across
+blocks. The mempool keeps an index by `(sender, nonce)` so `drain` reads the
+next runs directly instead of sorting the whole pool for each block.
+
+### Everything is verified, off the locks
+
+Every node checks every signature it receives: TXs from the API, TXs from
+gossip and TXs inside blocks. Profiling showed signature checks were 61% of CPU
+and ran under the mempool lock, so:
+
+- a batch's signatures are checked in parallel with `rayon`, outside the chain
+  and mempool locks;
+- TXs already verified in the mempool are not checked again when they arrive
+  inside a block (`VerifiedTransaction`, `Chain::push_trusted`);
+- a received block is hashed and its unknown signatures checked before the
+  locks are taken. Under the lock only the chain rules run.
+
+Locks are always taken in the same order (`chain`, then `mempool`) to avoid
+deadlocks.
+
+### Batches everywhere
+
+The spec asked for `POST /tx` with one transaction. The node exposes
+`POST /transactions`, which takes a batch, and gossips each admitted batch as one
+`NewTxs` message. One gossip message per TX overflowed the broadcast channel
+under load and stalled the chain. Blocks are capped at 20 000 TXs so a block
+always fits in a 16 MB WebSocket frame.
+
+### mDNS discovery instead of hard-coded peers
+
+The spec hard-coded peer addresses. mDNS lets three laptops find each other
+with no IPs to type, which mattered for the live demo. For each pair, only the
+node with the smaller ID dials, so each pair keeps one connection, and that node
+re-dials after any drop. The node ID is derived from the public key, so a
+restarted node reuses the existing dial loop instead of opening a second one.
+
+### Catch-up by replay, and no production before sync
+
+When a connection opens, each side replays its whole chain, then its mempool
+(100 TXs per message), then sends `HistoryEnd`. A late or restarted node
+catches up through the same path as a new one.
+
+A restarted node starts from genesis. If it produced its block 1 right away, it
+forked the running chain. A node now waits `3 x BLOCK_TIME_SECS` for discovery,
+then until every connected peer has finished its replay, before producing.
+
+### Network failures seen on real machines
+
+Tests on 3 laptops over ZeroTier and phone hotspots found failures that never
+happen on loopback. Each has its own fix:
+
+| Problem | Fix |
+|---|---|
+| Restarted node forks the chain ("expected 33, got 1" reconnect loop) | Wait for every peer's history (`HistoryEnd`) before producing |
+| A connection dies silently (NAT/VPN path change); a node stays isolated and the rotation stalls | `Ping` every 2 s when idle; drop a peer silent for 15 s; reconnect replays history |
+| iPhone hotspot gives every device `192.0.0.2`: a node dials itself | Skip `192.0.0.0/24` and link-local addresses; `Hello` with own key closes the connection |
+| Restarts multiplied connections on mobile data | Stable node ID derived from the public key |
+| Slow uplinks timed out on large replay messages | Smaller replay messages (~21 KB), 15 s send timeout |
+| A lagging peer silently missed a block from the broadcast channel | Disconnect a lagged peer and count a `sync_reset`; reconnecting replays history |
+
+### Invalid blocks drop the connection
+
+A block that fails validation closes the connection to the peer that sent it.
+The reconnect replays both histories, and the `sync_resets` metric counts these
+events. Already-known blocks are ignored.
+
+### Metrics that measure the real run
+
+- **TPS** is the rate between the first and last TX of the latest burst (a
+  burst ends after 1 s without TXs). An average over node uptime shrank the
+  longer the node ran before a benchmark.
+- **Propagation latency**: TX timestamp set by the client, to reception on each
+  node.
+- **Finality**: TX submission to inclusion in a block.
+- **Sync lag**: compare `height`, `last_block_hash` and `mempool_len` across
+  nodes, or read the dashboard banner.
+
+### Spec deviations
+
+| Spec | Implementation | Why |
+|---|---|---|
+| `POST /tx`, one TX | `POST /transactions`, a batch | Throughput: fewer requests, one gossip message per batch |
+| Hard-coded peers | mDNS discovery | No IPs to configure on 3 machines |
+| `Message { NewTx, NewBlock, Ping }` | adds `NewTxs`, `HistoryEnd`, `Hello` | Batches, catch-up at startup, self-connection detection |
+| `mempool.drain()` takes every TX | Nonce order, 20 000 TXs max per block | Replay protection and frame size |
+| Successor checks index and hash | Also timestamp, expected proposer, nonces | Consensus safety |
+| Block only when TXs are pending | Empty blocks too | The rotation must not stall |
+
+## Configuration
+
+Both binaries read environment variables. The node also reads an optional
+`.env` at the current directory (template: [.env.example](.env.example)).
+Variables set in the shell win, so several local nodes can share one `.env`
+and override `SECRET_KEY` and `PORT` on the command line. `.env` is ignored by
+git: never commit a secret key.
+
+### Node
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SECRET_KEY` | required | ed25519 secret key, 64 hex chars |
+| `AUTHORIZED_VALIDATORS` | required | Comma-separated hex public keys; order defines the rotation |
+| `PORT` | `3000` | HTTP + WebSocket port |
+| `BLOCK_TIME_SECS` | `2` | Block interval in seconds |
+| `LOG_FILE` | `logs/node-<PORT>.log` | Logs are also appended here, without ANSI colors |
+| `RUST_LOG` | `node=debug,tower_http=debug` | Log filter |
+
+### Client
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `NODE_URL` | `http://127.0.0.1:3000` | Node that receives the TXs |
+| `TX_COUNT` | unset | Total TXs, then wait for confirmations. Unset: send until Ctrl+C |
+| `CONCURRENCY` | `50` | Parallel workers, one sender key each |
+| `BATCH_SIZE` | `100` | Max TXs per `POST /transactions` |
+| `MIN_BATCH_SIZE` | `1` | Min batch size (uniform draw up to `BATCH_SIZE`) |
+| `MAX_PAUSE_MS` | `1000` | Max random pause before each batch; `0` = full speed |
+| `METRICS_URLS` | `NODE_URL` | Nodes to check for inclusion and read `/metrics` from |
+| `CONFIRM_TIMEOUT_SECS` | `60` | Max wait for inclusion on all nodes |
+| `POLL_INTERVAL_MS` | `500` | Block polling interval while confirming |
+
+## Node HTTP API
+
+| Route | Purpose |
+|---|---|
+| `POST /transactions` | Submit a `[Transaction]` batch; results in the same order; valid TXs are gossiped |
+| `GET /transactions/{hash}` | TX status: `pending`, or `included` with block index and hash |
+| `GET /blocks?limit=N` | Latest N block summaries without TXs, newest first (default 20, max 100), with per-block timing |
+| `GET /blocks/{index}` | Full block by index |
+| `GET /metrics` | `txs_received`, `tps`, `avg_propagation_ms`, `txs_committed`, `avg_finality_ms`, `chain_len`, `mempool_len`, `txs_rejected`, `sync_resets`, `height`, `last_block_hash`, `public_key` |
+| `GET /peers` | Peers found through mDNS: `[{node_id, urls}]` |
+| `GET /mempool` | Mempool grouped into runs of consecutive nonces per sender |
+| `GET /` | Live dashboard |
+| `GET /ws` | Node-to-node WebSocket |
+
+Read-only routes send CORS headers so a dashboard served by one node can poll
+the others.
 
 ## Dashboard
 
-Chaque node sert un dashboard live sur `/` (par exemple `http://127.0.0.1:3000/`) :
-débit de TX reçues par node sur les 60 dernières secondes, mempool, hauteur,
-propagation et finalité de chaque node, derniers blocs avec leur producteur, et
-un état du consensus (synchronisés, node en retard ou bloqué, aucun nouveau bloc, divergence).
+Every node serves a live dashboard on `/`. It finds the other nodes through
+`GET /peers`. If mDNS does not work, pass the list in the URL:
+`http://<IP_A>:3000/?nodes=http://<IP_A>:3000,http://<IP_B>:3000,http://<IP_C>:3000`.
 
-Les autres nodes sont trouvés via `GET /peers` (découverte mDNS). Si mDNS ne
-passe pas, fixer la liste dans l'URL :
-`http://<IP_PC_A>:3000/?nodes=http://<IP_PC_A>:3000,http://<IP_PC_B>:3000,http://<IP_PC_C>:3000`.
+It shows:
 
-Le dashboard suit aussi les tests et benchmarks :
+- received TX/s per node over the last 60 s;
+- TXs per block for the last 40 blocks, colored by producer;
+- per-node mempool treemap: one square per run of consecutive nonces, colored
+  by next block, later block (block full) or stuck behind a missing nonce;
+- per-block processing breakdown (lock wait, off-lock signatures, validation,
+  publish), with slow blocks flagged and the likely cause on hover;
+- height, mempool, propagation and finality per node;
+- a consensus banner: synced, node lagging or stuck, no new block, divergence.
 
-- `scripts/stress.sh` et `scripts/profile-nodes.sh` affichent son URL au démarrage ;
-- les nodes du `Testnet` (tests, Criterion) se déclarent les uns aux autres dans `GET /peers`, donc le `/` de n'importe lequel montre tout le réseau ;
-- `DASHBOARD_PORT=3200 cargo bench -p node --features testnet -- stress` fixe les ports (3200-3202) de chaque réseau lancé par le bench, et affiche l'URL à ouvrir une fois : le même onglet suit toutes les itérations (chaque itération repart d'une chaîne neuve). Le polling du navigateur ajoute un peu de charge aux mesures.
+The scripts print the dashboard URL. Testnet nodes (tests, benches) list each
+other in `/peers`, so any node's `/` shows the whole network.
 
-## Stress test (`scripts/stress.sh`)
-
-Nécessite `curl` et `jq` (et `openssl` en local). Le script affiche la
-progression des clients et les métriques de chaque node toutes les 2 s, puis
-attend que tous les nodes aient le même dernier bloc, les mêmes TX incluses et
-un mempool vide (code de sortie 1 sinon).
-
-**Sur une machine** (3 nodes lancés par le script sur les ports 8001 à 8003, 2 clients) :
+## Testing
 
 ```bash
-scripts/stress.sh
-```
-
-**Sur plusieurs machines** : lancer un node sur chaque PC (voir plus haut), puis
-depuis un seul PC pilote, avec un client par node :
-
-```bash
-NODES=http://<IP_PC_A>:3000,http://<IP_PC_B>:3000,http://<IP_PC_C>:3000 scripts/stress.sh
-```
-
-| Variable | Défaut | Rôle |
-|---|---|---|
-| `NODES` | vide (mode local) | URLs des nodes déjà lancés |
-| `CLIENTS` | nombre de nodes (2 en local) | Clients en parallèle, répartis sur les nodes |
-| `TX_COUNT` | `50000` | TX **par client** |
-| `CONCURRENCY` / `BATCH_SIZE` | `50` / `100` | Transmis à chaque client |
-| `CONFIRM_TIMEOUT_SECS` | `120` | Délai de confirmation de chaque client |
-| `SETTLE_TIMEOUT_SECS` | `60` | Délai d'attente de la convergence finale |
-| `LOG_DIR` | `target/stress` | Logs des nodes locaux |
-
-> **Limite connue** : un bloc de plus d'environ 30 000 TX dépasse 16 Mo de JSON,
-> la taille de trame maximale des WebSockets entre nodes. Les autres nodes ne
-> peuvent pas le recevoir et la chaîne s'arrête. Garder `CLIENTS × TX_COUNT`
-> sous ce seuil par intervalle de bloc tant que la taille des blocs n'est pas plafonnée.
-
-## Configuration (`.env` optionnel)
-
-Un modèle est disponible dans `.env.example`. Les variables déjà définies dans le shell restent prioritaires.
-
-### Variables du node
-
-| Variable | Défaut | Rôle |
-|---|---|---|
-| `SECRET_KEY` | requis | Clé secrète ed25519 (hex, 32 octets) |
-| `AUTHORIZED_VALIDATORS` | requis | Clés publiques hex séparées par des virgules (ordre = rotation PoA) |
-| `PORT` | `3000` | Port HTTP + WebSocket |
-| `BLOCK_TIME_SECS` | `2` | Intervalle de production des blocs (en secondes) |
-| `RUST_LOG` | `node=debug,tower_http=debug` | Filtre des logs |
-
-### Variables du client
-
-| Variable | Défaut | Rôle |
-|---|---|---|
-| `NODE_URL` | `http://127.0.0.1:3000` | Node cible des soumissions |
-| `TX_COUNT` | vide (continu) | Nombre total de TX à envoyer, puis attente des confirmations. Vide : envoi jusqu'à Ctrl+C |
-| `CONCURRENCY` | `50` | Nombre de tâches parallèles (1 clé expéditeur chacune) |
-| `BATCH_SIZE` | `100` | Taille max d'un lot `POST /transactions` |
-| `MIN_BATCH_SIZE` | `1` | Taille min d'un lot (tirage uniforme jusqu'à `BATCH_SIZE`) |
-| `MAX_PAUSE_MS` | `1000` | Pause aléatoire max avant chaque lot, par tâche (`0` = débit maximal) |
-| `METRICS_URLS` | `NODE_URL` | Liste des nodes où vérifier les confirmations et lire `/metrics` |
-| `CONFIRM_TIMEOUT_SECS` | `60` | Délai max pour la confirmation sur tous les nodes |
-| `POLL_INTERVAL_MS` | `500` | Fréquence de polling des blocs pour la confirmation |
-
-## API du node
-
-| Route | Rôle |
-|---|---|
-| `POST /transactions` | Soumet un lot `[Transaction]` et diffuse les TX valides aux peers |
-| `GET /transactions/{hash}` | État d'une TX (`pending` ou `included` avec numéro et hash de bloc) |
-| `GET /blocks?limit=N` | Résumé des N derniers blocs (20 par défaut, 100 max), du plus récent au plus ancien, sans les TX |
-| `GET /blocks/{index}` | Récupère un bloc par son index |
-| `GET /metrics` | `txs_received`, `tps` (débit réel du dernier envoi : TX reçues entre la première et la dernière réception ; un envoi se termine après 1 s sans TX), `avg_propagation_ms`, `txs_committed`, `avg_finality_ms`, `chain_len`, `mempool_len`, `txs_rejected` (TX refusées par `POST /transactions`), `sync_resets` (connexions peer coupées sur un bloc rejeté), `height`, `last_block_hash`, `public_key` |
-| `GET /peers` | Peers découverts par mDNS : `[{node_id, urls}]` |
-| `GET /mempool` | Contenu du mempool, regroupé par expéditeur (affiché par le dashboard) |
-| `GET /` | Dashboard live |
-| `GET /ws` | Connexion WebSocket entre nodes |
-
-## Tests
-
-```bash
-cargo test --workspace --all-features          # tests unitaires + test d'intégration
+cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 ```
 
-Le test d'intégration `crates/node/tests/network.rs` rejoue la démo finale par
-l'API publique : 3 validateurs, 500 TX envoyées au node A, puis vérification
-que les 3 nodes ont la même chaîne, toutes les TX incluses et un mempool vide.
-Il a besoin de la feature `testnet` (d'où `--all-features`).
+- Unit tests in `blockchain` cover signatures, tampering of every field,
+  commitments, rotation, timestamps, nonces and the block size limit.
+- Unit tests in `node` cover block production and acceptance, the sync gate,
+  metrics, batch gossip, history replay, the heartbeat, self-dial detection,
+  the HTTP API and the in-process testnet (rogue peers, late nodes).
+- `crates/client/src/confirmation_tests.rs` tests confirmation against a mock
+  node.
+- `crates/node/tests/network.rs` replays the final demo: 3 validators through
+  `node::testnet`, 500 TXs sent to node A, then every node must hold the same
+  chain with all TXs and an empty mempool. It needs the `testnet` feature,
+  hence `--all-features`.
 
-## Benchmark réseau (Criterion)
+## Benchmarks and profiling
 
-3 nodes validateurs tournent chacun dans une tâche Tokio (ports loopback) et une 4e tâche leur envoie des TX en HTTP (`node::testnet`, feature `testnet`).
+### Criterion network benchmarks
+
+`node::testnet` (feature `testnet`) runs 3 validator nodes as Tokio tasks on
+loopback ports, and a 4th task sends TXs over HTTP.
 
 ```bash
-cargo bench -p node --features testnet            # mesure complète
-cargo bench -p node --features testnet -- --test  # vérification rapide (1 itération)
+cargo bench -p node --features testnet            # full run
+cargo bench -p node --features testnet -- --test  # quick check, 1 iteration
+cargo bench -p node --features testnet -- stress  # stress ramp only
+DASHBOARD_PORT=3200 cargo bench -p node --features testnet  # fixed ports 3200-3202, follow live
 ```
 
-| Bench | Mesure |
+| Bench | Measures |
 |---|---|
-| `sync/load_to_sync/{100,1000,5000}` | Envoi de N TX au node A jusqu'à ce que les 3 nodes aient les mêmes blocs et un mempool vide |
-| `bad_sync/reset_on_bad_block` | Temps pour qu'un node coupe un peer qui envoie un bloc invalide |
-| `bad_sync/load_with_bad_blocks/1000` | Même charge, pendant qu'un peer malveillant envoie 5 blocs invalides au node B |
-| `catch_up/late_node/1000` | Rattrapage d'un nouveau node sur une chaîne contenant 1000 TX |
-| `stress/ramp/{tps}` | Montée en charge, blocs toutes les 10 ms : 12 expéditeurs cadencés (boucle ouverte) répartis sur les 3 nodes envoient `tps` TX/s pendant 2 s, puis 5 s pour tout committer. 3 runs par palier (hors Criterion, dont l'échantillonnage impose au moins 10 runs + chauffe ; 1 run avec `--test`). Débit offert ×1,5 à chaque palier à partir de 5 000 TX/s ; arrêt au premier palier dont le taux d'erreur (TX rejetées + perdues + non committées partout à temps) dépasse 1 % |
+| `sync/load_to_sync/{100,1000,5000}` | N TXs to node A until all 3 nodes have the same blocks and empty mempools |
+| `bad_sync/reset_on_bad_block` | Time for a node to drop a peer sending an invalid block |
+| `bad_sync/load_with_bad_blocks/1000` | Same load while a rogue peer sends 5 invalid blocks |
+| `catch_up/late_node/1000` | A new node catching up on a chain holding 1000 TXs |
+| `stress/ramp/{tps}` | 10 ms blocks; 12 paced senders offer `tps` TX/s for 2 s, then 5 s to commit. Starts at 5000 TX/s, x1.5 per step, stops after the first step above 1% errors. 3 runs per step, outside Criterion |
 
-`cargo bench -p node --features testnet -- stress` ne lance que le stress test ; il affiche le taux d'erreur de chaque palier puis le meilleur TPS jusqu'à la sync avec au plus 1 % d'erreur.
+After the run, extra statistics are printed and written to
+`target/criterion/network_stats.json`: sync time (mean, p50, p95, max), error
+rate, sync resets, propagation, finality, TPS to sync and largest block.
 
-Après Criterion, le bench affiche et écrit dans `target/criterion/network_stats.json` : temps moyen / p50 / p95 / max de sync, lag après la fin de l'envoi, taux d'erreur (TX rejetées ou perdues / TX envoyées), nombre de resets de sync (total, par bloc invalide, inattendus), propagation et finalité moyennes, TPS jusqu'à la sync, plus gros bloc (limite `MAX_TXS_PER_BLOCK` = 20 000).
+Measured on 3 validators with 50 ms blocks, after the performance work:
+6 x 5000 TXs synced at ~12.7k TX/s (was 4.7k), 12 x 5000 at ~11.9k TX/s (was
+stalling).
 
-## Flamegraph par node (samply)
+### Stress test script
 
-`scripts/profile-nodes.sh` lance 3 nodes (processus séparés `node-1..3`, ports 3101-3103, découverte mDNS) sous un seul [samply](https://github.com/mstange/samply), puis le client leur envoie `TX_COUNT` TX (défaut 50000, échantillonnage `SAMPLE_RATE` = 4000 Hz). Un seul terminal suffit. Le profil `target/profiles/nodes.json.gz` contient une piste par node (build `--profile profiling` : release + symboles).
-
-Un seul samply pour les 3 nodes : plusieurs instances épuisent `kernel.perf_event_mlock_kb` (`Failed to start profiling: mmap failed`).
+Needs `curl` and `jq` (plus `openssl` in local mode). It prints client progress
+and node metrics every 2 s, then waits until all nodes have the same last
+block, the same committed TXs and an empty mempool. It exits with code 1
+otherwise.
 
 ```bash
-cargo install --locked samply                # une fois
-sudo sysctl kernel.perf_event_paranoid=1     # Linux, une fois par démarrage
-scripts/profile-nodes.sh                     # TX_COUNT=50000 BLOCK_TIME_SECS=1 scripts/profile-nodes.sh
-samply load target/profiles/nodes.json.gz    # déplier node-N, Ctrl+clic sur toutes ses pistes tokio-rt-worker, onglet "Flame Graph"
+scripts/stress.sh                                           # 3 local nodes, 2 clients
+NODES=http://<IP_A>:3000,http://<IP_B>:3000,http://<IP_C>:3000 scripts/stress.sh  # running nodes
 ```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `NODES` | unset (local mode) | URLs of already running nodes |
+| `CLIENTS` | number of nodes (2 locally) | Parallel clients, spread over the nodes |
+| `TX_COUNT` | `50000` | TXs **per client** |
+| `CONCURRENCY` / `BATCH_SIZE` | `50` / `100` | Passed to each client |
+| `CONFIRM_TIMEOUT_SECS` | `120` | Per-client confirmation timeout |
+| `SETTLE_TIMEOUT_SECS` | `60` | Final convergence timeout |
+| `LOG_DIR` | `target/stress` | Local node logs |
+
+### Per-node flamegraphs (samply)
+
+`scripts/profile-nodes.sh` starts 3 nodes (`node-1..3`, ports 3101-3103) under
+one [samply](https://github.com/mstange/samply) process, then sends `TX_COUNT`
+TXs (default 50 000, `SAMPLE_RATE` 4000 Hz). It builds with
+`--profile profiling` (release + debug symbols). On macOS each node runs under
+its own samply, because samply cannot attach to the signed system `bash`.
+
+```bash
+cargo install --locked samply                # once
+sudo sysctl kernel.perf_event_paranoid=1     # Linux, once per boot
+scripts/profile-nodes.sh
+samply load target/profiles/nodes.json.gz    # expand node-N, Ctrl+click its tokio-rt-worker tracks, "Flame Graph" tab
+```
+
+## Known limits
+
+- **No turn skipping**: if a validator is down, the chain waits for its turn.
+- **No fork choice**: a fork that already formed is not repaired; there is no
+  longest-chain rule.
+- **Slow links**: over relayed or mobile networks, throughput between nodes
+  drops a lot. Prefer a single LAN.
+- **No balances**: `amount` is signed and stored but no account state is
+  checked; this is a ledger of signed transfers, not a currency.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
